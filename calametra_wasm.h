@@ -21,9 +21,9 @@ extern "C" {
 #endif
 
 #define CALAMETRA_WASM_SDK_VERSION_MAJOR 0
-#define CALAMETRA_WASM_SDK_VERSION_MINOR 3
-#define CALAMETRA_WASM_SDK_VERSION_PATCH 2
-#define CALAMETRA_WASM_SDK_VERSION "0.3.2"
+#define CALAMETRA_WASM_SDK_VERSION_MINOR 4
+#define CALAMETRA_WASM_SDK_VERSION_PATCH 0
+#define CALAMETRA_WASM_SDK_VERSION "0.4.0"
 
 #define CALAMETRA_WASM_STEP_CONTINUE  0
 #define CALAMETRA_WASM_STEP_MILESTONE 1
@@ -243,6 +243,14 @@ static inline int32_t calametra_assert_always(uint32_t id, uint64_t cond, uint64
     return calametra_wasm_assert_always((int32_t)id, cond ? 1 : 0, (int64_t)detail);
 }
 
+static inline int32_t calametra_assert_always_or_unreachable(uint32_t id, uint64_t cond, uint64_t detail) {
+    return calametra_wasm_assert_always((int32_t)id, cond ? 1 : 0, (int64_t)detail);
+}
+
+static inline int32_t calametra_assert_unreachable(uint32_t id, uint64_t detail) {
+    return calametra_wasm_assert_always((int32_t)id, 0, (int64_t)detail);
+}
+
 static inline void calametra_assert_sometimes(uint32_t id, uint64_t cond, uint64_t detail) {
     calametra_wasm_assert_sometimes((int32_t)id, cond ? 1 : 0, (int64_t)detail);
 }
@@ -271,18 +279,22 @@ static inline void calametra_finish(uint64_t status) {
  * `__wasm32__`, and compiles cleanly as a static string on native `CALAMETRA_SDK_LOCAL_STUB`
  * builds). Pass the declared symbol to `calametra_wasm_*_named(...)` at call sites.
  */
-#define CALAMETRA_CATALOG_KIND_ALWAYS    1U
-#define CALAMETRA_CATALOG_KIND_SOMETIMES 2U
-#define CALAMETRA_CATALOG_KIND_REACHABLE 3U
-#define CALAMETRA_CATALOG_KIND_METRIC    4U
+#define CALAMETRA_CATALOG_KIND_ALWAYS                1U
+#define CALAMETRA_CATALOG_KIND_SOMETIMES             2U
+#define CALAMETRA_CATALOG_KIND_REACHABLE             3U
+#define CALAMETRA_CATALOG_KIND_METRIC                4U
+#define CALAMETRA_CATALOG_KIND_ALWAYS_OR_UNREACHABLE 5U
+#define CALAMETRA_CATALOG_KIND_UNREACHABLE           6U
 
 static inline uint32_t calametra_catalog_id(uint8_t kind, const char *name) {
     uint32_t hash = 0U;
     switch (kind) {
-        case CALAMETRA_CATALOG_KIND_ALWAYS:    hash = 0x5916da7aU; break; /* fnv1a_32("always:")    */
-        case CALAMETRA_CATALOG_KIND_SOMETIMES: hash = 0x26a44c81U; break; /* fnv1a_32("sometimes:") */
-        case CALAMETRA_CATALOG_KIND_REACHABLE: hash = 0x12daa6beU; break; /* fnv1a_32("reachable:") */
-        case CALAMETRA_CATALOG_KIND_METRIC:    hash = 0xb9e6d5e1U; break; /* fnv1a_32("metric:")    */
+        case CALAMETRA_CATALOG_KIND_ALWAYS:                hash = 0x5916da7aU; break; /* fnv1a_32("always:")                */
+        case CALAMETRA_CATALOG_KIND_SOMETIMES:             hash = 0x26a44c81U; break; /* fnv1a_32("sometimes:")             */
+        case CALAMETRA_CATALOG_KIND_REACHABLE:             hash = 0x12daa6beU; break; /* fnv1a_32("reachable:")             */
+        case CALAMETRA_CATALOG_KIND_METRIC:                hash = 0xb9e6d5e1U; break; /* fnv1a_32("metric:")                */
+        case CALAMETRA_CATALOG_KIND_ALWAYS_OR_UNREACHABLE: hash = 0xd3687ec1U; break; /* fnv1a_32("always_or_unreachable:") */
+        case CALAMETRA_CATALOG_KIND_UNREACHABLE:           hash = 0xcbef3291U; break; /* fnv1a_32("unreachable:")           */
         default: return 0U;
     }
     if (name) {
@@ -336,6 +348,12 @@ static inline uint32_t calametra_catalog_id(uint8_t kind, const char *name) {
 #define CALAMETRA_WASM_DEFINE_ALWAYS(SYM, name_lit) \
     CALAMETRA_WASM_DEFINE_CATALOG(SYM, "1", name_lit)
 
+#define CALAMETRA_WASM_DEFINE_ALWAYS_OR_UNREACHABLE(SYM, name_lit) \
+    CALAMETRA_WASM_DEFINE_CATALOG(SYM, "5", name_lit)
+
+#define CALAMETRA_WASM_DEFINE_UNREACHABLE(SYM, name_lit) \
+    CALAMETRA_WASM_DEFINE_CATALOG(SYM, "6", name_lit)
+
 #define CALAMETRA_WASM_DEFINE_SOMETIMES(SYM, name_lit) \
     CALAMETRA_WASM_DEFINE_CATALOG(SYM, "2", name_lit)
 
@@ -345,10 +363,12 @@ static inline uint32_t calametra_catalog_id(uint8_t kind, const char *name) {
 #define CALAMETRA_WASM_DEFINE_METRIC(SYM, name_lit) \
     CALAMETRA_WASM_DEFINE_CATALOG(SYM, "4", name_lit)
 
-#define CALAMETRA_WASM_FNV1A_PREFIX_ALWAYS    0x5916da7aU /* fnv1a_32("always:")    */
-#define CALAMETRA_WASM_FNV1A_PREFIX_SOMETIMES 0x26a44c81U /* fnv1a_32("sometimes:") */
-#define CALAMETRA_WASM_FNV1A_PREFIX_REACHABLE 0x12daa6beU /* fnv1a_32("reachable:") */
-#define CALAMETRA_WASM_FNV1A_PREFIX_METRIC    0xb9e6d5e1U /* fnv1a_32("metric:")    */
+#define CALAMETRA_WASM_FNV1A_PREFIX_ALWAYS                0x5916da7aU /* fnv1a_32("always:")                */
+#define CALAMETRA_WASM_FNV1A_PREFIX_SOMETIMES             0x26a44c81U /* fnv1a_32("sometimes:")             */
+#define CALAMETRA_WASM_FNV1A_PREFIX_REACHABLE             0x12daa6beU /* fnv1a_32("reachable:")             */
+#define CALAMETRA_WASM_FNV1A_PREFIX_METRIC                0xb9e6d5e1U /* fnv1a_32("metric:")                */
+#define CALAMETRA_WASM_FNV1A_PREFIX_ALWAYS_OR_UNREACHABLE 0xd3687ec1U /* fnv1a_32("always_or_unreachable:") */
+#define CALAMETRA_WASM_FNV1A_PREFIX_UNREACHABLE           0xcbef3291U /* fnv1a_32("unreachable:")           */
 
 #define CALAMETRA_WASM_FNV_B1(h, s, n, i) \
     (((uint32_t)(h) ^ (((uint32_t)(i) < (uint32_t)(n)) ? (uint32_t)(unsigned char)(s)[((uint32_t)(i) < (uint32_t)(n)) ? (uint32_t)(i) : 0U] : 0U)) \
@@ -366,6 +386,18 @@ static inline uint32_t calametra_catalog_id(uint8_t kind, const char *name) {
     calametra_wasm_assert_always( \
         (int32_t)CALAMETRA_WASM_CATALOG_ID_LIT(CALAMETRA_WASM_FNV1A_PREFIX_ALWAYS, (name_arr)), \
         (cond) ? 1 : 0, \
+        (int64_t)(detail))
+
+#define calametra_wasm_assert_always_or_unreachable_named(name_arr, cond, detail) \
+    calametra_wasm_assert_always( \
+        (int32_t)CALAMETRA_WASM_CATALOG_ID_LIT(CALAMETRA_WASM_FNV1A_PREFIX_ALWAYS_OR_UNREACHABLE, (name_arr)), \
+        (cond) ? 1 : 0, \
+        (int64_t)(detail))
+
+#define calametra_wasm_assert_unreachable_named(name_arr, detail) \
+    calametra_wasm_assert_always( \
+        (int32_t)CALAMETRA_WASM_CATALOG_ID_LIT(CALAMETRA_WASM_FNV1A_PREFIX_UNREACHABLE, (name_arr)), \
+        0, \
         (int64_t)(detail))
 
 #define calametra_wasm_assert_sometimes_named(name_arr, cond, detail) \

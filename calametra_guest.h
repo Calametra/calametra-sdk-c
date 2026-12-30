@@ -31,9 +31,9 @@ extern "C" {
 
 #ifndef CALAMETRA_SDK_VERSION
 #define CALAMETRA_SDK_VERSION_MAJOR 0
-#define CALAMETRA_SDK_VERSION_MINOR 3
-#define CALAMETRA_SDK_VERSION_PATCH 2
-#define CALAMETRA_SDK_VERSION "0.3.2"
+#define CALAMETRA_SDK_VERSION_MINOR 4
+#define CALAMETRA_SDK_VERSION_PATCH 0
+#define CALAMETRA_SDK_VERSION "0.4.0"
 #endif
 
 #define CALAMETRA_VMCALL_FINISH           0xca50UL
@@ -45,6 +45,14 @@ extern "C" {
 #define CALAMETRA_VMCALL_METRIC           0xca57UL
 #define CALAMETRA_VMCALL_SANCOV_FLUSH     0xca58UL
 #define CALAMETRA_VMCALL_FAULT_HOOK       0xca59UL
+#define CALAMETRA_VMCALL_GUIDE            0xca5aUL
+#define CALAMETRA_VMCALL_CORRELATE        0xca5bUL
+#define CALAMETRA_VMCALL_FAIL_CTX         0xca5cUL
+
+#define CALAMETRA_GUIDE_DIR_MAX_U64       0UL
+#define CALAMETRA_GUIDE_DIR_MIN_U64       1UL
+#define CALAMETRA_GUIDE_DIR_MAX_I64       2UL
+#define CALAMETRA_GUIDE_DIR_MIN_I64       3UL
 
 #define CALAMETRA_SANCOV_MODE_BITMAP      0UL
 #define CALAMETRA_SANCOV_MODE_RING        1UL
@@ -147,6 +155,27 @@ static inline uint64_t calametra_fault_hook_slab_preset(void) {
     return 0;
 }
 
+static inline uint64_t calametra_guide(uint32_t id, uint64_t value, uint8_t dir) {
+    (void)id;
+    (void)value;
+    (void)dir;
+    return 0;
+}
+
+static inline uint64_t calametra_correlate(uint64_t span_id, uint32_t stage, uint64_t detail) {
+    (void)span_id;
+    (void)stage;
+    (void)detail;
+    return 0;
+}
+
+static inline uint64_t calametra_fail_ctx(uint32_t id, const uint8_t *buf, uint64_t len) {
+    (void)id;
+    (void)buf;
+    (void)len;
+    return 0;
+}
+
 static inline void calametra_finish(uint64_t status) {
     fprintf(stderr, "[calametra-sdk:local] finish status=%llu\n",
             (unsigned long long)status);
@@ -155,8 +184,92 @@ static inline void calametra_finish(uint64_t status) {
 
 #elif defined(__x86_64__)
 
+#include <stddef.h>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <stdlib.h>
+#endif
+
+#define CALAMETRA_CPUID_LEAF     0x40000000U
+#define CALAMETRA_CPUID_SIG_EBX  0x616c6143U /* "Cala" */
+#define CALAMETRA_CPUID_SIG_ECX  0x7274656dU /* "metr" */
+#define CALAMETRA_CPUID_SIG_EDX  0x00564861U /* "aHV\0" */
+
+CALAMETRA_NO_SANCOV
+static inline int calametra_cpuid_is_calametra(uint32_t ecx1, uint32_t ebx, uint32_t ecx, uint32_t edx) {
+    return ((ecx1 & (1U << 31)) != 0U) &&
+           ebx == CALAMETRA_CPUID_SIG_EBX &&
+           ecx == CALAMETRA_CPUID_SIG_ECX &&
+           edx == CALAMETRA_CPUID_SIG_EDX;
+}
+
+CALAMETRA_NO_SANCOV
+static inline void calametra_cpuid_raw(uint32_t leaf, uint32_t *eax, uint32_t *ebx,
+                                       uint32_t *ecx, uint32_t *edx) {
+    uint32_t a, b, c, d;
+    __asm__ volatile(
+        "cpuid"
+        : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+        : "a"(leaf), "c"(0U)
+    );
+    *eax = a;
+    *ebx = b;
+    *ecx = c;
+    *edx = d;
+}
+
+CALAMETRA_NO_SANCOV
 static inline int calametra_sdk_present(void) {
-    return 1;
+    /* Tri-state cache: 0 = unprobed, 1 = absent (host/prod), 2 = present (Calametra VMX). */
+    static int calametra_present_state = 0;
+    int st = __atomic_load_n(&calametra_present_state, __ATOMIC_ACQUIRE);
+    if (st != 0) {
+        return st == 2;
+    }
+    uint32_t a1 = 0, b1 = 0, c1 = 0, d1 = 0;
+    calametra_cpuid_raw(1U, &a1, &b1, &c1, &d1);
+    int present = 0;
+    if ((c1 & (1U << 31)) != 0U) {
+        uint32_t ah = 0, bh = 0, ch = 0, dh = 0;
+        calametra_cpuid_raw(CALAMETRA_CPUID_LEAF, &ah, &bh, &ch, &dh);
+        present = calametra_cpuid_is_calametra(c1, bh, ch, dh);
+    }
+    __atomic_store_n(&calametra_present_state, present ? 2 : 1, __ATOMIC_RELEASE);
+    return present;
+}
+
+CALAMETRA_NO_SANCOV
+static inline uint64_t calametra_host_os_rand_u64(void) {
+    uint64_t out = 0;
+#if defined(__linux__) && !defined(__KERNEL__)
+    /* Linux x86-64 SYS_getrandom = 318 (strict ISO C99/C11 safe, no _GNU_SOURCE needed). */
+    for (int tries = 0; tries < 4; tries++) {
+        long ret;
+        __asm__ volatile(
+            "syscall"
+            : "=a"(ret)
+            : "a"(318L), "D"(&out), "S"((long)sizeof(out)), "d"(0L)
+            : "rcx", "r11", "memory"
+        );
+        if (ret == (long)sizeof(out)) {
+            return out;
+        }
+        if (ret != -4L /* -EINTR */) {
+            break;
+        }
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+    arc4random_buf(&out, sizeof(out));
+    return out;
+#endif
+    /* Fallback if syscall unavailable: mix RDTSC (outside Calametra only). */
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    out = ((uint64_t)hi << 32) | (uint64_t)lo;
+    out ^= out >> 30;
+    out *= 0xbf58476d1ce4e5b9ULL;
+    out ^= out >> 27;
+    out *= 0x94d049bb133111ebULL;
+    return out ^ (out >> 31);
 }
 
 CALAMETRA_NO_SANCOV
@@ -173,50 +286,61 @@ static inline uint64_t calametra_vmcall3(uint64_t leaf, uint64_t arg1,
 }
 
 static inline uint64_t calametra_setup_complete(uint64_t flags) {
+    if (!calametra_sdk_present()) return 0;
     return calametra_vmcall3(CALAMETRA_VMCALL_SETUP_COMPLETE, flags, 0, 0);
 }
 
 static inline uint64_t calametra_assert_always(uint32_t id, uint64_t cond, uint64_t detail) {
+    if (!calametra_sdk_present()) return cond ? 0ULL : 1ULL;
     return calametra_vmcall3(CALAMETRA_VMCALL_ASSERT_ALWAYS, (uint64_t)id, cond ? 1ULL : 0ULL, detail);
 }
 
 static inline uint64_t calametra_assert_sometimes(uint32_t id, uint64_t cond, uint64_t detail) {
+    if (!calametra_sdk_present()) return 0;
     return calametra_vmcall3(CALAMETRA_VMCALL_ASSERT_SOMETIMES, (uint64_t)id, cond ? 1ULL : 0ULL, detail);
 }
 
 static inline uint64_t calametra_assert_reachable(uint32_t id, uint64_t detail) {
+    if (!calametra_sdk_present()) return 0;
     return calametra_vmcall3(CALAMETRA_VMCALL_ASSERT_REACHABLE, (uint64_t)id, detail, 0);
 }
 
 static inline uint64_t calametra_rand_u64(void) {
+    if (!calametra_sdk_present()) return calametra_host_os_rand_u64();
     return calametra_vmcall3(CALAMETRA_VMCALL_RAND_U64, 0, 0, 0);
 }
 
 static inline uint64_t calametra_metric(uint32_t id, uint64_t value) {
+    if (!calametra_sdk_present()) return 0;
     return calametra_vmcall3(CALAMETRA_VMCALL_METRIC, (uint64_t)id, value, 0);
 }
 
 CALAMETRA_NO_SANCOV
 static inline uint64_t calametra_sancov_flush_bitmap(const uint64_t *bitmap, uint64_t byte_len) {
+    if (!calametra_sdk_present()) return 0;
     return calametra_vmcall3(CALAMETRA_VMCALL_SANCOV_FLUSH, (uint64_t)(uintptr_t)bitmap, byte_len,
                              CALAMETRA_SANCOV_MODE_BITMAP);
 }
 
 CALAMETRA_NO_SANCOV
 static inline uint64_t calametra_sancov_flush_ring(const uint32_t *ring, uint64_t count) {
+    if (!calametra_sdk_present()) return 0;
     return calametra_vmcall3(CALAMETRA_VMCALL_SANCOV_FLUSH, (uint64_t)(uintptr_t)ring,
                              count * sizeof(uint32_t), CALAMETRA_SANCOV_MODE_RING);
 }
 
 static inline uint64_t calametra_fault_hook_alloc(uint64_t tag) {
+    if (!calametra_sdk_present()) return 0;
     return calametra_vmcall3(CALAMETRA_VMCALL_FAULT_HOOK, CALAMETRA_FAULT_HOOK_ALLOC, tag, 0);
 }
 
 static inline uint64_t calametra_fault_hook_fd(uint64_t tag) {
+    if (!calametra_sdk_present()) return 0;
     return calametra_vmcall3(CALAMETRA_VMCALL_FAULT_HOOK, CALAMETRA_FAULT_HOOK_FD, tag, 0);
 }
 
 static inline uint64_t calametra_fault_hook_slab_preset(void) {
+    if (!calametra_sdk_present()) return 0;
     return calametra_vmcall3(CALAMETRA_VMCALL_FAULT_HOOK, CALAMETRA_FAULT_HOOK_SLAB_QUERY, 0, 0);
 }
 
@@ -301,7 +425,20 @@ static inline int32_t calametra_apply_kernel_fault_preset(void) {
     return calametra_apply_kernel_fault_preset_at("/sys/kernel/debug");
 }
 #endif
+static inline uint64_t calametra_guide(uint32_t id, uint64_t value, uint8_t dir) {
+    if (!calametra_sdk_present()) return 0;
+    return calametra_vmcall3(CALAMETRA_VMCALL_GUIDE, (uint64_t)id, value, (uint64_t)dir);
+}
+static inline uint64_t calametra_correlate(uint64_t span_id, uint32_t stage, uint64_t detail) {
+    if (!calametra_sdk_present()) return 0;
+    return calametra_vmcall3(CALAMETRA_VMCALL_CORRELATE, span_id, (uint64_t)stage, detail);
+}
+static inline uint64_t calametra_fail_ctx(uint32_t id, const uint8_t *buf, uint64_t len) {
+    if (!buf || len == 0 || len > 512ULL || !calametra_sdk_present()) return 0;
+    return calametra_vmcall3(CALAMETRA_VMCALL_FAIL_CTX, (uint64_t)id, (uint64_t)(uintptr_t)buf, len);
+}
 static inline void calametra_finish(uint64_t status) {
+    if (!calametra_sdk_present()) return;
     __asm__ volatile(
         "vmcall"
         :
@@ -310,7 +447,8 @@ static inline void calametra_finish(uint64_t status) {
     );
 }
 
-#elif defined(__arm__) || defined(__thumb__) || defined(__riscv) || defined(__aarch64__)
+#elif !defined(__linux__) && !defined(__APPLE__) && !defined(_WIN32) && !defined(__FreeBSD__) && \
+      (defined(__arm__) || defined(__thumb__) || defined(__riscv) || defined(__aarch64__))
 
 /*
  * Generic MCU MMIO SDK Window (0x5FFFF000..0x5FFFF100).
@@ -458,6 +596,30 @@ static inline uint64_t calametra_metric(uint32_t id, uint64_t value) {
     return rc;
 }
 
+static inline uint64_t calametra_guide(uint32_t id, uint64_t value, uint8_t dir) {
+    uintptr_t irq = calametra_irq_save();
+    calametra_mmio_write32(CALAMETRA_MMIO_REG_ARG0, id);
+    calametra_mmio_write32(CALAMETRA_MMIO_REG_ARG1, (uint32_t)(value & 0xFFFFFFFFULL));
+    calametra_mmio_write32(CALAMETRA_MMIO_REG_ARG2, (uint32_t)(value >> 32));
+    calametra_mmio_write32(CALAMETRA_MMIO_REG_ARG3, (uint32_t)dir);
+    calametra_mmio_write32(CALAMETRA_MMIO_REG_CMD, (uint32_t)CALAMETRA_VMCALL_GUIDE);
+    uint64_t rc = (uint64_t)calametra_mmio_read32(CALAMETRA_MMIO_REG_STATUS);
+    calametra_irq_restore(irq);
+    return rc;
+}
+
+static inline uint64_t calametra_correlate(uint64_t span_id, uint32_t stage, uint64_t detail) {
+    uintptr_t irq = calametra_irq_save();
+    calametra_mmio_write32(CALAMETRA_MMIO_REG_ARG0, (uint32_t)(span_id & 0xFFFFFFFFULL));
+    calametra_mmio_write32(CALAMETRA_MMIO_REG_ARG1, (uint32_t)(span_id >> 32));
+    calametra_mmio_write32(CALAMETRA_MMIO_REG_ARG2, stage);
+    calametra_mmio_write32(CALAMETRA_MMIO_REG_ARG3, (uint32_t)(detail & 0xFFFFFFFFULL));
+    calametra_mmio_write32(CALAMETRA_MMIO_REG_CMD, (uint32_t)CALAMETRA_VMCALL_CORRELATE);
+    uint64_t rc = (uint64_t)calametra_mmio_read32(CALAMETRA_MMIO_REG_STATUS);
+    calametra_irq_restore(irq);
+    return rc;
+}
+
 static inline void calametra_finish(uint64_t status) {
     uintptr_t irq = calametra_irq_save();
     calametra_mmio_write32(CALAMETRA_MMIO_REG_ARG0, (uint32_t)(status & 0xFFFFFFFFULL));
@@ -466,8 +628,62 @@ static inline void calametra_finish(uint64_t status) {
     calametra_irq_restore(irq);
 }
 
+#elif defined(__linux__) || defined(__APPLE__) || defined(_WIN32) || defined(__FreeBSD__)
+
+/* Hosted non-x86_64 targets (e.g. macOS Apple Silicon, Linux aarch64): fast no-op + OS RNG. */
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <stdlib.h>
+#endif
+
+static inline int calametra_sdk_present(void) { return 0; }
+static inline uint64_t calametra_setup_complete(uint64_t flags) { (void)flags; return 0; }
+static inline uint64_t calametra_assert_always(uint32_t id, uint64_t cond, uint64_t detail) {
+    (void)id; (void)detail; return cond ? 0ULL : 1ULL;
+}
+static inline uint64_t calametra_assert_sometimes(uint32_t id, uint64_t cond, uint64_t detail) {
+    (void)id; (void)cond; (void)detail; return 0;
+}
+static inline uint64_t calametra_assert_reachable(uint32_t id, uint64_t detail) {
+    (void)id; (void)detail; return 0;
+}
+static inline uint64_t calametra_rand_u64(void) {
+    uint64_t out = 0;
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    arc4random_buf(&out, sizeof(out));
+    return out;
 #else
-#error "calametra_guest.h requires x86_64, ARM/Thumb, RISC-V, AArch64, or -DCALAMETRA_SDK_LOCAL_STUB"
+    static uint64_t st = 0x9e3779b97f4a7c15ULL;
+    uint64_t z = __atomic_add_fetch(&st, 0x9e3779b97f4a7c15ULL, __ATOMIC_RELAXED);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+#endif
+}
+static inline uint64_t calametra_metric(uint32_t id, uint64_t value) {
+    (void)id; (void)value; return 0;
+}
+static inline uint64_t calametra_sancov_flush_bitmap(const uint64_t *bitmap, uint64_t byte_len) {
+    (void)bitmap; (void)byte_len; return 0;
+}
+static inline uint64_t calametra_sancov_flush_ring(const uint32_t *ring, uint64_t count) {
+    (void)ring; (void)count; return 0;
+}
+static inline uint64_t calametra_fault_hook_alloc(uint64_t tag) { (void)tag; return 0; }
+static inline uint64_t calametra_fault_hook_fd(uint64_t tag) { (void)tag; return 0; }
+static inline uint64_t calametra_fault_hook_slab_preset(void) { return 0; }
+static inline uint64_t calametra_guide(uint32_t id, uint64_t value, uint8_t dir) {
+    (void)id; (void)value; (void)dir; return 0;
+}
+static inline uint64_t calametra_correlate(uint64_t span_id, uint32_t stage, uint64_t detail) {
+    (void)span_id; (void)stage; (void)detail; return 0;
+}
+static inline uint64_t calametra_fail_ctx(uint32_t id, const uint8_t *buf, uint64_t len) {
+    (void)id; (void)buf; (void)len; return 0;
+}
+static inline void calametra_finish(uint64_t status) { (void)status; }
+
+#else
+#error "calametra_guest.h requires x86_64, ARM/Thumb, RISC-V, AArch64, hosted OS, or -DCALAMETRA_SDK_LOCAL_STUB"
 #endif
 
 /*
@@ -477,28 +693,55 @@ static inline void calametra_finish(uint64_t status) {
  * and `detail`/`value` exactly once, and emit `SHF_ALLOC = 0` ELF `.calametra.catalog` records
  * with `FLAG_PACKER_HASH = 0x0001` (0 bytes in `PT_LOAD` / MCU flash / guest RAM).
  */
-#define CALAMETRA_CATALOG_KIND_ALWAYS    1U
-#define CALAMETRA_CATALOG_KIND_SOMETIMES 2U
-#define CALAMETRA_CATALOG_KIND_REACHABLE 3U
-#define CALAMETRA_CATALOG_KIND_METRIC    4U
+#define CALAMETRA_CATALOG_KIND_ALWAYS                1U
+#define CALAMETRA_CATALOG_KIND_SOMETIMES             2U
+#define CALAMETRA_CATALOG_KIND_REACHABLE             3U
+#define CALAMETRA_CATALOG_KIND_METRIC                4U
+#define CALAMETRA_CATALOG_KIND_ALWAYS_OR_UNREACHABLE 5U
+#define CALAMETRA_CATALOG_KIND_UNREACHABLE           6U
 
 /*
  * Precomputed FNV-1a-32 states after hashing the domain-separation prefix (`"{kind_tag}:"`),
  * plus an unrolled 128-byte compile-time folding helper so GCC and Clang both fold string
  * literals to a single immediate `u32` at `-O2` with 0 bytes in `.rodata` / `PT_LOAD`.
  */
-#define CALAMETRA_FNV1A_PREFIX_ALWAYS    0x5916da7aU /* fnv1a_32("always:")    */
-#define CALAMETRA_FNV1A_PREFIX_SOMETIMES 0x26a44c81U /* fnv1a_32("sometimes:") */
-#define CALAMETRA_FNV1A_PREFIX_REACHABLE 0x12daa6beU /* fnv1a_32("reachable:") */
-#define CALAMETRA_FNV1A_PREFIX_METRIC    0xb9e6d5e1U /* fnv1a_32("metric:")    */
+#define CALAMETRA_FNV1A_PREFIX_ALWAYS                0x5916da7aU /* fnv1a_32("always:")                */
+#define CALAMETRA_FNV1A_PREFIX_SOMETIMES             0x26a44c81U /* fnv1a_32("sometimes:")             */
+#define CALAMETRA_FNV1A_PREFIX_REACHABLE             0x12daa6beU /* fnv1a_32("reachable:")             */
+#define CALAMETRA_FNV1A_PREFIX_METRIC                0xb9e6d5e1U /* fnv1a_32("metric:")                */
+#define CALAMETRA_FNV1A_PREFIX_ALWAYS_OR_UNREACHABLE 0xd3687ec1U /* fnv1a_32("always_or_unreachable:") */
+#define CALAMETRA_FNV1A_PREFIX_UNREACHABLE           0xcbef3291U /* fnv1a_32("unreachable:")           */
+
+static inline uint64_t calametra_guide_maximize(uint32_t id, uint64_t value) {
+    return calametra_guide(id, value, (uint8_t)CALAMETRA_GUIDE_DIR_MAX_U64);
+}
+static inline uint64_t calametra_guide_minimize(uint32_t id, uint64_t value) {
+    return calametra_guide(id, value, (uint8_t)CALAMETRA_GUIDE_DIR_MIN_U64);
+}
+static inline uint64_t calametra_guide_maximize_i64(uint32_t id, int64_t value) {
+    return calametra_guide(id, (uint64_t)value, (uint8_t)CALAMETRA_GUIDE_DIR_MAX_I64);
+}
+static inline uint64_t calametra_guide_minimize_i64(uint32_t id, int64_t value) {
+    return calametra_guide(id, (uint64_t)value, (uint8_t)CALAMETRA_GUIDE_DIR_MIN_I64);
+}
+
+static inline uint64_t calametra_assert_always_or_unreachable(uint32_t id, uint64_t cond, uint64_t detail) {
+    return calametra_assert_always(id, cond, detail);
+}
+
+static inline uint64_t calametra_assert_unreachable(uint32_t id, uint64_t detail) {
+    return calametra_assert_always(id, 0ULL, detail);
+}
 
 static inline uint32_t calametra_catalog_id(uint8_t kind, const char *name) {
     const char *prefix = "";
     switch (kind) {
-        case CALAMETRA_CATALOG_KIND_ALWAYS:    prefix = "always:";    break;
-        case CALAMETRA_CATALOG_KIND_SOMETIMES: prefix = "sometimes:"; break;
-        case CALAMETRA_CATALOG_KIND_REACHABLE: prefix = "reachable:"; break;
-        case CALAMETRA_CATALOG_KIND_METRIC:    prefix = "metric:";    break;
+        case CALAMETRA_CATALOG_KIND_ALWAYS:                prefix = "always:";                break;
+        case CALAMETRA_CATALOG_KIND_SOMETIMES:             prefix = "sometimes:";             break;
+        case CALAMETRA_CATALOG_KIND_REACHABLE:             prefix = "reachable:";             break;
+        case CALAMETRA_CATALOG_KIND_METRIC:                prefix = "metric:";                break;
+        case CALAMETRA_CATALOG_KIND_ALWAYS_OR_UNREACHABLE: prefix = "always_or_unreachable:"; break;
+        case CALAMETRA_CATALOG_KIND_UNREACHABLE:           prefix = "unreachable:";           break;
         default: return 0U;
     }
     uint32_t hash = 0x811c9dc5UL;
@@ -561,6 +804,22 @@ static inline uint32_t calametra_catalog_id(uint8_t kind, const char *name) {
         calametra_assert_always( \
             CALAMETRA_CATALOG_ID_LIT(CALAMETRA_FNV1A_PREFIX_ALWAYS, name_lit), \
             (cond), (detail)); \
+    })
+
+#define CALAMETRA_ASSERT_ALWAYS_OR_UNREACHABLE(name_lit, cond, detail) \
+    __extension__ ({ \
+        CALAMETRA_EMIT_ELF_CATALOG("5", name_lit); \
+        calametra_assert_always_or_unreachable( \
+            CALAMETRA_CATALOG_ID_LIT(CALAMETRA_FNV1A_PREFIX_ALWAYS_OR_UNREACHABLE, name_lit), \
+            (cond), (detail)); \
+    })
+
+#define CALAMETRA_ASSERT_UNREACHABLE(name_lit, detail) \
+    __extension__ ({ \
+        CALAMETRA_EMIT_ELF_CATALOG("6", name_lit); \
+        calametra_assert_unreachable( \
+            CALAMETRA_CATALOG_ID_LIT(CALAMETRA_FNV1A_PREFIX_UNREACHABLE, name_lit), \
+            (detail)); \
     })
 
 #define CALAMETRA_ASSERT_SOMETIMES(name_lit, cond, detail) \
